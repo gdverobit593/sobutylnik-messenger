@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcrypt');
 const { Server } = require('socket.io');
 const http = require('http');
+const crypto = require('crypto');
 
 const app = express();
 const server = http.createServer(app);
@@ -28,6 +29,94 @@ app.use(express.json());
 
 app.get('/health', (_req, res) => {
   res.json({ ok: true });
+});
+
+function getTelegramBotToken() {
+  return process.env.TELEGRAM_BOT_TOKEN;
+}
+
+function telegramApiBase() {
+  const token = getTelegramBotToken();
+  if (!token) {
+    throw new Error('TELEGRAM_BOT_TOKEN is not configured');
+  }
+  return `https://api.telegram.org/bot${token}`;
+}
+
+function verifyTelegramLoginPayload(payload) {
+  const token = getTelegramBotToken();
+  if (!token) return false;
+  if (!payload || typeof payload !== 'object') return false;
+  const { hash, ...rest } = payload;
+  if (!hash) return false;
+
+  const dataCheckString = Object.keys(rest)
+    .sort()
+    .map((k) => `${k}=${rest[k]}`)
+    .join('\n');
+
+  const secretKey = crypto.createHash('sha256').update(token).digest();
+  const hmac = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+  return hmac === hash;
+}
+
+app.get('/tg/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/tg/updates', async (req, res) => {
+  try {
+    const offset = req.query.offset ? Number(req.query.offset) : 0;
+    const limit = req.query.limit ? Number(req.query.limit) : 100;
+
+    const url = new URL(`${telegramApiBase()}/getUpdates`);
+    url.searchParams.set('offset', String(Number.isFinite(offset) ? offset : 0));
+    url.searchParams.set('limit', String(Number.isFinite(limit) ? limit : 100));
+
+    const tgRes = await fetch(url);
+    const data = await tgRes.json();
+    if (!data.ok) {
+      return res.status(500).json({ error: data.description || 'Telegram API error' });
+    }
+    return res.json({ ok: true, result: data.result || [] });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'Telegram proxy error' });
+  }
+});
+
+app.post('/tg/send', async (req, res) => {
+  try {
+    const { text, user, chatId } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'Text is required' });
+    }
+
+    if (!verifyTelegramLoginPayload(user)) {
+      return res.status(401).json({ error: 'Telegram auth required' });
+    }
+
+    const targetChatId = chatId || process.env.TELEGRAM_CHAT_ID;
+    if (!targetChatId) {
+      return res.status(400).json({ error: 'TELEGRAM_CHAT_ID is not configured' });
+    }
+
+    const prefix = user?.username ? `@${user.username}` : (user?.first_name || 'User');
+    const composed = `${prefix}: ${text.trim()}`;
+
+    const url = new URL(`${telegramApiBase()}/sendMessage`);
+    url.searchParams.set('chat_id', String(targetChatId));
+    url.searchParams.set('text', composed);
+
+    const tgRes = await fetch(url);
+    const data = await tgRes.json();
+    if (!data.ok) {
+      return res.status(500).json({ error: data.description || 'Telegram send failed' });
+    }
+
+    return res.json({ ok: true, result: data.result });
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || 'Telegram proxy error' });
+  }
 });
 
 // Database
